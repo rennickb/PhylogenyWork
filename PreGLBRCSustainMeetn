@@ -1,0 +1,308 @@
+###############################################################
+# Phylogenetic Pipeline — MUSCLE alignment → ML tree (phangorn)
+# Author: Bryan Rennick
+# Date: 15Oct2025
+# Compatible: Windows (parallel PSOCK)
+###############################################################
+
+# ------------------------------------------------------------
+# ------------------------------------------------------------
+# --- 1. Load required packages
+# ------------------------------------------------------------
+# ------------------------------------------------------------
+
+library(Biostrings)   # For reading and handling DNAStringSets
+library(msa)          # For multiple sequence alignment (MUSCLE)
+library(ape)          # For trees, DNAbin, distances, write.tree()
+library(phangorn)     # For ML phylogenetics and bootstrapping
+library(parallel)     # For multi-core bootstrapping
+
+# ------------------------------------------------------------
+# ------------------------------------------------------------
+# --- 2. Setup
+# ------------------------------------------------------------
+# ------------------------------------------------------------
+
+setwd("C:/.../GLBRC Isolates/Phylogenies/Combined Phylogenies/For Poster")  # Adjust as needed
+list.files()
+set.seed(123)  # Reproducibility
+
+# Load FASTA file 
+fasta_file <- "Pruned.fasta"
+
+# ------------------------------------------------------------
+# ------------------------------------------------------------
+# --- 3. Read and align sequences
+# ------------------------------------------------------------
+# ------------------------------------------------------------
+
+# Read sequences from FASTA — Biostrings
+sequences <- readDNAStringSet(fasta_file)
+
+if (length(sequences) < 2) stop("FASTA must contain at least two sequences.")
+
+# Perform multiple sequence alignment using MUSCLE — msa
+#############################(This step takes time... Be patient)
+alignment <- msa(sequences, method = "Muscle", gapOpening=420, gapExtension=0, maxiters=16,
+                 cluster="upgmamax", SUEFF=0.4, brenner=FALSE,
+                 order="input", verbose=TRUE)
+
+# Convert alignment to DNAStringSet for trimming — Biostrings
+alignment_DNAStringSet <- DNAStringSet(alignment)
+
+# ------------------------------------------------------------
+# ------------------------------------------------------------
+# --- 4. Trim columns with >50% gaps
+# ------------------------------------------------------------
+# ------------------------------------------------------------
+
+# Convert alignment to matrix — Biostrings
+alignment_mat <- as.matrix(alignment_DNAStringSet)
+
+# Handle edge cases
+if (is.vector(alignment_mat)) alignment_mat <- matrix(alignment_mat, nrow = 1)
+
+# Calculate gap frequency per column — base R + logical indexing
+gap_freq <- colMeans(alignment_mat == "-")
+
+# Identify columns with ≤ 50% gaps — base R
+keep_cols <- which(gap_freq <= 0.5)
+if (length(keep_cols) == 0) stop("All alignment columns were filtered out (>50% gaps).")
+# IMPORTANT: Ensure at least 1 column remains
+if (length(keep_cols) == 0) stop("All columns filtered — trimming too strict!")
+
+# Subset matrix to keep only those columns — base R
+
+trimmed_mat <- alignment_mat[, keep_cols, drop = FALSE]
+trimmed_seqs <- apply(trimmed_mat, 1, paste0, collapse = "")
+
+# Check all sequences are same length
+seq_lengths <- nchar(trimmed_seqs)
+if (length(unique(seq_lengths)) != 1) {
+  stop("Trimmed sequences are not equal length — check alignment trimming step.")}
+
+
+#safety checks
+if (is.vector(alignment_mat)) alignment_mat <- matrix(alignment_mat, nrow = 1)
+if (length(keep_cols) == 0) stop("All columns were filtered out (>50% gaps).")
+
+# Convert trimmed matrix back to DNAStringSet — Biostrings + base R
+trimmed_alignment <- DNAStringSet(apply(trimmed_mat, 1, paste0, collapse = ""))
+names(trimmed_alignment) <- names(alignment_DNAStringSet)  # Keep sequence names
+
+# Optional: verify trimming
+message("Trimmed alignment length range: ", 
+        paste(range(width(trimmed_alignment)), collapse = " - "))
+
+# ------------------------------------------------------------
+# ------------------------------------------------------------
+# --- 5. Save trimmed alignment
+# ------------------------------------------------------------
+# ------------------------------------------------------------
+
+timestamp <- format(Sys.time(), "%Y-%m-%d_%Hh%Mm%Ss")
+trimmed_file <- paste0("trimmed_aligned_sequences_", timestamp, ".fasta")
+
+#You may want to view this in an alignment viewer program such as Mesquete
+write.dna(as.DNAbin(trimmed_alignment), file = trimmed_file, format = "fasta")
+message("Saved trimmed alignment to: ", trimmed_file)
+
+# ------------------------------------------------------------
+# ------------------------------------------------------------
+# --- 6. Prepare for phylogenetic analysis
+# ------------------------------------------------------------
+# ------------------------------------------------------------
+
+# Convert trimmed alignment to DNAbin for downstream analysis — ape
+trimmed_DNAbin <- as.DNAbin(trimmed_alignment)
+
+# Convert to character matrix for phyDat
+alignment_matrix <- as.matrix(as.character(trimmed_alignment)) # Biostrings
+alignment_phydat <- phyDat(alignment_matrix, type = "DNA") # phangorn
+
+# ------------------------------------------------------------
+# ------------------------------------------------------------
+# --- 7. Build initial NJ tree (for comparison only)
+# ------------------------------------------------------------
+# ------------------------------------------------------------
+
+# Compute distance matrix (K80 model) — ape
+dist_matrix <- dist.dna(trimmed_DNAbin, model = "K80")
+
+# Build NJ and plot tree for quick preview - usually way off, un-comment if needed— ape
+#tree_nj <- nj(dist_matrix)
+#plot(tree_nj, main = "Neighbor-Joining Tree", cex = 0.8)
+
+# ------------------------------------------------------------
+# ------------------------------------------------------------
+# --- 8. Maximum Likelihood Tree (phangorn)
+# ------------------------------------------------------------
+# ------------------------------------------------------------
+
+widths <- width(trimmed_alignment)
+summary(widths)
+if (length(unique(widths)) != 1) {
+  warning("Unequal sequence lengths detected after trimming: ", paste(unique(widths), collapse = ", "))
+}
+
+
+
+# Compute ML distance matrix
+dist_matrix_ml <- dist.ml(alignment_phydat)
+if (inherits(dist_matrix_ml, "dist")) dist_matrix_ml <- as.matrix(dist_matrix_ml)
+
+# Defensive check — ensure valid matrix
+if (is.null(dist_matrix_ml) || length(dist_matrix_ml) == 0) {
+  warning("ML distance matrix is empty; using K80 NJ tree instead.")
+  dist_matrix_k80 <- as.matrix(dist.dna(trimmed_DNAbin, model = "K80"))
+  
+  # If the K80 matrix still has missing values, remove problematic sequences
+  if (any(is.na(dist_matrix_k80))) {
+    warning("NA values found in K80 distance matrix — removing problematic sequences and retrying...")
+    na_seqs <- unique(c(
+      rownames(dist_matrix_k80)[rowSums(is.na(dist_matrix_k80)) > 0],
+      colnames(dist_matrix_k80)[colSums(is.na(dist_matrix_k80)) > 0]
+    ))
+    
+    trimmed_DNAbin <- trimmed_DNAbin[!(names(trimmed_DNAbin) %in% na_seqs)]
+    dist_matrix_k80 <- as.matrix(dist.dna(trimmed_DNAbin, model = "K80"))
+  }
+  
+  # Use njs() for safety
+  tree_start <- njs(dist_matrix_k80)
+  
+} else {
+  # Handle missing distances in ML matrix
+  if (any(is.na(dist_matrix_ml))) {
+    warning("NA values detected in ML distance matrix. Attempting to remove problematic sequences...")
+    
+    if (nrow(dist_matrix_ml) >= 3) {
+      na_seqs <- unique(c(
+        rownames(dist_matrix_ml)[rowSums(is.na(dist_matrix_ml)) > 0],
+        colnames(dist_matrix_ml)[colSums(is.na(dist_matrix_ml)) > 0]
+      ))
+      
+      if (length(na_seqs) > 0) {
+        warning("Removing sequences with insufficient overlap: ", paste(na_seqs, collapse = ", "))
+        alignment_phydat <- subset(alignment_phydat, !(names(alignment_phydat) %in% na_seqs))
+        dist_matrix_ml <- as.matrix(dist.ml(alignment_phydat))
+      }
+    } else {
+      warning("Too few sequences left to filter — skipping NA removal.")
+    }
+  }
+  
+  # Validate final distance matrix
+  valid_matrix <- !is.null(dist_matrix_ml) &&
+    is.matrix(dist_matrix_ml) &&
+    all(!is.na(dim(dist_matrix_ml))) &&
+    nrow(dist_matrix_ml) >= 3 &&
+    !any(is.na(dist_matrix_ml))
+  
+  if (!valid_matrix) {
+    warning("Distance matrix incomplete or invalid; using K80 NJ tree as fallback.")
+    dist_matrix_k80 <- as.matrix(dist.dna(trimmed_DNAbin, model = "K80"))
+    if (any(is.na(dist_matrix_k80))) {
+      warning("NA values found in fallback K80 matrix — using njs() instead.")
+      tree_start <- njs(dist_matrix_k80)
+    } else {
+      tree_start <- nj(dist_matrix_k80)
+    }
+  } else {
+    tree_start <- njs(dist_matrix_ml)
+  }
+}
+
+# Fit and optimize ML tree
+fit <- pml(tree_start, data = alignment_phydat)
+
+fit_opt <- optim.pml(
+  fit,
+  model = "GTR",
+  optGamma = TRUE,
+  optInv = TRUE,
+  rearrangement = "stochastic",
+  control = pml.control(trace = 0)
+)
+
+plot(fit_opt$tree, main = "Maximum Likelihood Tree", cex = 0.8)
+message("ML tree optimization complete.")
+
+
+#####
+# Check for missing distances
+if (any(is.na(dist_matrix_ml))) {
+  warning("NA values detected in ML distance matrix. Attempting to remove problematic sequences...")
+  
+  # Drop sequences with NA distances
+  na_seqs <- unique(c(rownames(dist_matrix_ml)[rowSums(is.na(dist_matrix_ml)) > 0],
+                      colnames(dist_matrix_ml)[colSums(is.na(dist_matrix_ml)) > 0]))
+  
+  alignment_phydat <- subset(alignment_phydat, !(names(alignment_phydat) %in% na_seqs))
+  dist_matrix_ml <- dist.ml(alignment_phydat)
+}
+
+# If still too few distances, fall back to K80
+if (any(is.na(dist_matrix_ml))) {
+  warning("Distance matrix still incomplete; using K80 NJ tree as starting tree.")
+  dist_matrix_k80 <- dist.dna(trimmed_DNAbin, model = "K80")
+  tree_start <- nj(dist_matrix_k80)
+} else {
+  tree_start <- njs(dist_matrix_ml)
+}
+####
+###########
+
+
+# Build starting tree using njs(), which can handle NAs
+tree_start <- njs(dist_matrix_ml)
+
+# Create initial ML model fit — phangorn
+fit <- pml(tree_start, data = alignment_phydat)
+
+# Optimize model — GTR + Gamma + Invariant sites — phangorn 
+#############################(This step takes time... Be patient)
+fit_opt <- optim.pml(
+  fit,
+  model = "GTR",
+  optGamma = TRUE,
+  optInv = TRUE,
+  rearrangement = "stochastic",
+  control = pml.control(trace = 0)
+)
+
+# Plot optimized ML tree — ape (for base plotting)
+plot(fit_opt$tree, main = "Maximum Likelihood Tree", cex = 0.8)
+
+
+
+#-------------------------------------------------------
+#Trying to utilize multiple cores on my Windows PC for bootstrapping - there are different methods for Apple/Linux machines
+#-------------------------------------------------------
+n_cores <- min(8, detectCores() - 1) 
+#detectCores()
+
+# Create a PSOCK cluster with 4 cores (adjust this to match your CPU)
+cl <- makeCluster(n_cores, type = "PSOCK")
+
+# Let phangorn know to use this cluster
+clusterEvalQ(cl, { library(phangorn) })
+
+# Export necessary variables/data to each cluster worker
+clusterExport(cl, varlist = c("fit_opt", "alignment_phydat"))
+
+# Run parallel bootstrapping (100 replicates) — phangorn
+bs <- bootstrap.pml(fit_opt, bs = 100, optNni = TRUE, cluster = cl)
+
+# Stop cluster when done
+stopCluster(cl)
+
+# Plot ML tree with bootstrap values — phangorn + ape
+plotBS(fit_opt$tree, bs, p = 50, main = "ML Tree with Bootstrap Support")
+
+# Save tree to file — ape
+#write.tree(fit_opt$tree, file = "phylogeny_tree.nwk")
+write.tree(fit_opt$tree, file = paste0("phylogeny_tree_",
+          format(Sys.time(), "%Y-%m-%d_%Hh%Mm"), ".nwk"))
+
+
